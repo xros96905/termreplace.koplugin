@@ -17,15 +17,12 @@ package.preload["ffi/archiver"] = function()
             i = i + 1
             local f = self.files[i]
             if f then
-                self.current = f
-                return { path = f.path, mode = f.mode or "file", size = #f.content }
+                return { path = f.path, mode = f.mode or "file", size = #f.content, index = i }
             end
         end
     end
-    function Reader:extractToMemory(path)
-        assert(self.current.path == path, "extract of non-current entry")
-        self.extracted = (self.extracted or 0) + 1
-        return self.current.content
+    function Reader:extractToMemory(index)
+        return self.files[index].content
     end
     function Reader:close() end
     function Writer:new() return setmetatable({ files = {}, comp = {} }, Writer) end
@@ -169,12 +166,67 @@ end)
 
 test("replaceAt with a subset", function()
     local content = "<p>A x A y A</p>"
-    local cm = Edit.compile{ find = "A", replace = "BB" }
-    local matches = Edit.findIn(content, cm)
+    local matches = Edit.findIn(content, Edit.compile{ find = "A" })
     eq(#matches, 3)
-    local out, n, placed = Edit.replaceAt(content, matches, cm.repl, function(i) return i ~= 2 end)
+    local out, n, placed, kept = Edit.replaceAt(content, matches, function(i) return i ~= 2 and "BB" or nil end)
     eq(out, "<p>BB x A y BB</p>"); eq(n, 2)
     eq(out:sub(placed[2].s, placed[2].e), "BB", "placed positions account for earlier growth")
+    eq(out:sub(kept[2], kept[2]), "A", "kept positions too")
+end)
+
+test("spaces match line breaks in the source", function()
+    local out, n = run("<p>Lin\n  Feng and Lin Feng</p>", { find = "Lin Feng", replace = "X" })
+    eq(out, "<p>X and X</p>"); eq(n, 2)
+    local _, n2 = run("<p>LIN\nfeng</p>", { find = "Lin Feng", replace = "X", case_sensitive = false })
+    eq(n2, 1)
+end)
+
+test("a new term containing the old one is not applied twice", function()
+    local rule = { find = "Lin", replace = "Lin Feng" }
+    local out, n = run("<p>Lin met Lin Feng and Lin</p>", rule)
+    eq(out, "<p>Lin Feng met Lin Feng and Lin Feng</p>"); eq(n, 2)
+    local _, again = run(out, rule)
+    eq(again, 0)
+end)
+
+test("case-only changes", function()
+    local out, n = run("<p>sect SECT Sect</p>", { find = "sect", replace = "Sect", case_sensitive = false })
+    eq(out, "<p>Sect Sect Sect</p>"); eq(n, 2)
+end)
+
+local function wild(src, find)
+    return run(src, { find = find, replace = "", wildcard = true })
+end
+
+test("wildcard in the middle", function()
+    local out, n = wild("<p>End. visit ⓐⓑ★novel.c૦m for the latest chapter</p><p>visit a(b)c.com for the latest chapter!</p>",
+        "visit * for the latest chapter")
+    eq(out, "<p>End. </p><p>!</p>"); eq(n, 2)
+end)
+
+test("wildcard at the edges takes one run without spaces", function()
+    eq(wild("<p>updated by freew(e)bnovel.(c)om He left.</p>", "updated by *"), "<p> He left.</p>")
+    eq(wild("<p>Go to novel·fire·net for more</p>", "* for more"), "<p>Go to </p>")
+    local _, n = wild("<p>updated by</p>", "updated by *")
+    eq(n, 0, "needs something to match")
+end)
+
+test("wildcard limits: length and tags", function()
+    local long = string.rep("word ", 30)
+    local _, n = wild("<p>visit " .. long .. "for more</p>", "visit * for more")
+    eq(n, 0)
+    local out, n2 = wild("<p>visit " .. long .. "visit x.com for more</p>", "visit * for more")
+    eq(n2, 1); eq(out, "<p>visit " .. long .. "</p>", "a nearer start still matches")
+    local _, n3 = wild("<p>visit <a>x.com</a> for more</p>", "visit * for more")
+    eq(n3, 0)
+    local _, n4 = wild("<p>visit " .. string.rep("林", 60) .. " for more</p>", "visit * for more")
+    eq(n4, 1, "characters are counted, not bytes")
+end)
+
+test("only * finds nothing, * is literal without the option", function()
+    eq(Edit.compile{ find = " * ", wildcard = true }, nil)
+    local out = run("<p>a*b axb</p>", { find = "a*b", replace = "c" })
+    eq(out, "<p>c axb</p>")
 end)
 
 test("text entry detection", function()
@@ -235,124 +287,213 @@ end)
 
 -- ---------------------------------------------------------------- book flow
 
-test("readBook: reading order, only text kept, progress per entry", function()
-    makeBook("/b.epub", "<p>Foo one</p>", "<p>Foo two Foo</p>")
+local CH1, CH2, TOC = "OEBPS/Text/ch1.xhtml", "OEBPS/Text/ch 2.xhtml", "OEBPS/toc.ncx"
+local PLAIN_TOC = "<text>Chapter</text>"
+
+local function openBook(...)
+    makeBook("/b.epub", ...)
+    return assert(Edit.inspect("/b.epub"))
+end
+local function text(path) return entryContent("/b.epub", path) end
+local function apply(book, change, ...)
+    local counts, batches = Edit.apply(book, { change }, true, ...)
+    assert(counts, batches)
+    return counts[1], batches[1]
+end
+
+test("inspect: reading order and file count", function()
+    local book = openBook("<p>a</p>", "<p>b</p>")
+    eq(book.order[CH1], 1); eq(book.order[CH2], 2); eq(book.order[TOC], 3)
+    eq(book.count, 8); eq(book.mimetype, "application/epub+zip")
+end)
+
+test("scan: order, keys, labels, existing, progress", function()
     local calls = {}
-    local book = assert(Edit.readBook("/b.epub", function(done, total) calls[#calls + 1] = done .. "/" .. total end))
-    eq(#calls, 8); eq(calls[1], "1/8"); eq(calls[8], "8/8")
-    eq(book.entries[1].path, "OEBPS/Text/ch1.xhtml")
-    eq(book.entries[2].path, "OEBPS/Text/ch 2.xhtml")
-    eq(book.entries[3].path, "OEBPS/toc.ncx", "non-spine entries last")
-    eq(book.by_path["OEBPS/style.css"], nil)
-    eq(book.mimetype, "application/epub+zip")
+    local res = assert(Edit.scan(openBook("<p>Foo one Bar</p>", "<p>Foo two Foo</p>"),
+        { find = "Foo", replace = "Bar" }, { list = true },
+        function(done, total) calls[#calls + 1] = done .. "/" .. total end))
+    eq(res.total, 4); eq(res.existing, 1)
+    eq(res.occs[1].key, CH1 .. ":1"); eq(res.occs[3].key, CH2 .. ":2"); eq(res.occs[4].key, TOC .. ":1")
+    eq(res.occs[1].text, "[Foo] one Bar")
+    assert(res.occs[3].label ~= nil and res.occs[4].label == nil, "toc has no position label")
+    eq(#calls, 8); eq(calls[8], "8/8")
 end)
 
-test("readBook can be stopped", function()
-    makeBook("/b.epub", "<p>x</p>", "<p>y</p>")
-    local book, err = Edit.readBook("/b.epub", function(done) return done < 3 end)
-    eq(book, nil); eq(err, Edit.STOPPED)
+test("scan: limit and stop", function()
+    local book = openBook("<p>Foo</p>", "<p>Foo Foo</p>")
+    local res = assert(Edit.scan(book, { find = "Foo", replace = "Bar" }, { list = true, limit = 3 }))
+    eq(res.too_many, true); eq(res.occs, nil); eq(res.total, 4, "still counts everything")
+    local none, err = Edit.scan(book, { find = "Foo", replace = "Bar" }, {}, function(done) return done < 3 end)
+    eq(none, nil); eq(err, Edit.STOPPED)
 end)
 
-test("scan: order, keys, labels", function()
-    makeBook("/b.epub", "<p>Foo one</p>", "<p>Foo two Foo</p>")
-    local book = assert(Edit.readBook("/b.epub"))
-    local occs = Edit.scan(book, { find = "Foo", replace = "Bar" }, { snippets = true })
-    eq(#occs, 4)
-    eq(occs[1].key, "1:1"); eq(occs[2].key, "2:1"); eq(occs[3].key, "2:2"); eq(occs[4].key, "3:1")
-    eq(occs[1].text, "[Foo] one")
-    eq(occs[1].label, "12%") -- byte 4 of 34 bytes of spine text
-    assert(occs[3].label ~= nil and occs[4].label == nil, "toc has no position label")
+test("scan: variants grouped by text", function()
+    local res = assert(Edit.scan(openBook("<p>visit a.com now</p><p>visit b.com now</p>", "<p>visit b.com now</p>"),
+        { find = "visit * now", replace = "", wildcard = true }, { variants = true }))
+    eq(#res.variants, 2)
+    eq(res.variants[1].text, "visit b.com now"); eq(res.variants[1].count, 2)
 end)
 
-test("apply all + write: mimetype first and stored, other files copied", function()
-    makeBook("/b.epub", "<p>Foo one</p>", "<p>Foo two Foo</p>")
-    local book = assert(Edit.readBook("/b.epub"))
-    local n = Edit.applyRule(book, { find = "Foo", replace = "Bar" })
+test("apply all: mimetype first, media stored, other files copied", function()
+    local n, batch = apply(openBook("<p>Foo one</p>", "<p>Foo two Foo</p>"), { rule = { find = "Foo", replace = "Bar" } })
     eq(n, 4)
-    local calls = 0
-    assert(Edit.writeBook(book, "/b.epub", function() calls = calls + 1 end))
-    eq(calls, 8)
     local out = fake_archives["/b.epub"]
     eq(out[1].path, "mimetype"); eq(out.comp["mimetype"], "store")
-    eq(out.comp["OEBPS/Text/ch1.xhtml"], "deflate")
-    eq(#out, 8)
-    eq(entryContent("/b.epub", "OEBPS/Text/ch1.xhtml"), "<p>Bar one</p>")
-    eq(entryContent("/b.epub", "OEBPS/Text/ch 2.xhtml"), "<p>Bar two Bar</p>")
-    eq(entryContent("/b.epub", "OEBPS/toc.ncx"), "<navPoint><text>Bar</text></navPoint>")
-    eq(entryContent("/b.epub", "OEBPS/style.css"), ".Foo{}")
-    eq(entryContent("/b.epub", "OEBPS/img.jpg"), "\0\1Foo")
+    eq(out.comp[CH1], "deflate"); eq(out.comp["OEBPS/img.jpg"], "store"); eq(#out, 8)
+    eq(text(CH1), "<p>Bar one</p>"); eq(text(CH2), "<p>Bar two Bar</p>")
+    eq(text(TOC), "<navPoint><text>Bar</text></navPoint>")
+    eq(text("OEBPS/style.css"), ".Foo{}"); eq(text("OEBPS/img.jpg"), "\0\1Foo")
+    eq(#batch.recs, 0, "compact history"); eq(batch.all[CH2], 2)
 end)
 
-test("apply a selection only", function()
-    makeBook("/b.epub", "<p>Foo one</p>", "<p>Foo two Foo</p>")
-    local book = assert(Edit.readBook("/b.epub"))
-    local n = Edit.applyRule(book, { find = "Foo", replace = "Bar" }, { ["2:2"] = true, ["1:1"] = true })
-    eq(n, 2)
-    eq(book.entries[1].content, "<p>Bar one</p>")
-    eq(book.entries[2].content, "<p>Foo two Bar</p>")
-    eq(book.entries[3].content, "<navPoint><text>Foo</text></navPoint>")
+test("apply a selection, by key and by text", function()
+    local n = apply(openBook("<p>Foo one</p>", "<p>Foo two Foo</p>"),
+        { rule = { find = "Foo", replace = "Bar" }, keys = { [CH2 .. ":2"] = true } })
+    eq(n, 1); eq(text(CH1), "<p>Foo one</p>"); eq(text(CH2), "<p>Foo two Bar</p>")
+    n = apply(openBook("<p>by a.com</p>", "<p>by hand</p>"),
+        { rule = { find = "by *", replace = "", wildcard = true }, texts = { ["by a.com"] = true } })
+    eq(n, 1); eq(text(CH1), "<p></p>"); eq(text(CH2), "<p>by hand</p>")
+end)
+
+test("counting several rules doesn't write", function()
+    local book = openBook("<p>A B</p>", "<p>x</p>")
+    local counts = assert(Edit.apply(book, { { rule = { find = "A", replace = "B" } }, { rule = { find = "B", replace = "C" } } }, false))
+    eq(counts[1], 1); eq(counts[2], 2); eq(text(CH1), "<p>A B</p>")
 end)
 
 test("stopping the write leaves the original untouched", function()
-    makeBook("/b.epub", "<p>Foo</p>", "<p>x</p>")
-    local book = assert(Edit.readBook("/b.epub"))
-    Edit.applyRule(book, { find = "Foo", replace = "Bar" })
-    local ok, err = Edit.writeBook(book, "/b.epub", function(done) return done < 5 end)
-    eq(ok, nil); eq(err, Edit.STOPPED)
+    local book = openBook("<p>Foo</p>", "<p>x</p>")
+    local counts, err = Edit.apply(book, { { rule = { find = "Foo", replace = "Bar" } } }, true, function(done) return done < 5 end)
+    eq(counts, nil); eq(err, Edit.STOPPED)
     eq(fake_archives["/b.epub.termreplace-tmp"], nil, "temp file removed")
-    eq(entryContent("/b.epub", "OEBPS/Text/ch1.xhtml"), "<p>Foo</p>")
+    eq(text(CH1), "<p>Foo</p>")
 end)
 
 -- ---------------------------------------------------------------- undo
 
 local RULE = { find = "Foo", replace = "Lin" }
 
+local function changeBack(book, rule, batches, keys, new_term)
+    local found = assert(Edit.findPlaces(book, rule, batches))
+    local n, left, switched = Edit.changePlaces(book, rule, found, keys, new_term)
+    assert(n, left)
+    return n, found, left, switched
+end
+
 test("undo changes back only the places that were changed", function()
-    -- "Lin" already exists in the book before the replacement
-    makeBook("/u.epub", "<p>Lin and Foo met.</p>", "<p>Foo saw Lin.</p>", "<text>Chapter</text>")
-    local book = assert(Edit.readBook("/u.epub"))
-    local n, batch = Edit.applyRule(book, RULE)
-    eq(n, 2); eq(#batch.recs, 2)
-    eq(book.entries[1].content, "<p>Lin and Lin met.</p>")
-    local keys, matched, unmatched = Edit.matchRecords(book, RULE, { batch })
-    eq(matched, 2); eq(unmatched, 0)
-    eq(Edit.applyRule(book, Edit.reverse(RULE), keys), 2)
-    eq(book.entries[1].content, "<p>Lin and Foo met.</p>")
-    eq(book.entries[2].content, "<p>Foo saw Lin.</p>")
+    local c1, c2 = "<p>Lin and Foo met.</p>", "<p>Foo saw Foo.</p>"
+    local book = openBook(c1, c2, PLAIN_TOC)
+    local _, batch = apply(book, { rule = RULE })
+    eq(#batch.recs, 1, "mixed chapter is detailed"); eq(batch.all[CH2], 2)
+    local n, found, left = changeBack(book, RULE, { batch })
+    eq(n, 3); eq(found.unmatched, 0); eq(found.total, 4)
+    eq(Edit.batchIsEmpty(left), true)
+    eq(text(CH1), c1); eq(text(CH2), c2)
 end)
 
 test("undo falls back to position when the text around changed", function()
-    makeBook("/u.epub", "<p>Lin and Foo met.</p>", "<p>x</p>", "<text>Chapter</text>")
-    local book = assert(Edit.readBook("/u.epub"))
-    local _, batch = Edit.applyRule(book, RULE)
-    -- a later edit changes the words right after the replaced name
-    Edit.applyRule(book, { find = "met", replace = "talked" })
-    local keys, matched, unmatched = Edit.matchRecords(book, RULE, { batch })
-    eq(matched, 1); eq(unmatched, 0)
-    Edit.applyRule(book, Edit.reverse(RULE), keys)
-    eq(book.entries[1].content, "<p>Lin and Foo talked.</p>")
+    local book = openBook("<p>Lin and Foo met.</p>", "<p>x</p>", PLAIN_TOC)
+    local _, batch = apply(book, { rule = RULE })
+    apply(book, { rule = { find = "met", replace = "talked" } })
+    changeBack(book, RULE, { batch })
+    eq(text(CH1), "<p>Lin and Foo talked.</p>")
 end)
 
 test("undo reports places it can't find safely", function()
-    makeBook("/u.epub", "<p>Lin and Foo met.</p>", "<p>x</p>", "<text>Chapter</text>")
-    local book = assert(Edit.readBook("/u.epub"))
-    local _, batch = Edit.applyRule(book, RULE)
-    -- context changed AND the number of "Lin" in the chapter changed
-    Edit.applyRule(book, { find = "met", replace = "met Lin" })
-    local keys, matched, unmatched = Edit.matchRecords(book, RULE, { batch })
-    eq(matched, 0); eq(unmatched, 1)
-    eq(next(keys), nil)
+    local book = openBook("<p>Lin and Foo met.</p>", "<p>Foo met</p>", PLAIN_TOC)
+    local _, batch = apply(book, { rule = RULE })
+    apply(book, { rule = { find = "met", replace = "met Lin" } })
+    local found = assert(Edit.findPlaces(book, RULE, { batch }))
+    eq(found.matched, 0); eq(found.unmatched, 2)
+    eq(found.lost.all[CH2], 1); eq(#found.lost.recs, 1)
 end)
 
-test("undo after a partial replacement keeps untouched places", function()
-    makeBook("/u.epub", "<p>Foo. Foo. Foo.</p>", "<p>x</p>", "<text>Chapter</text>")
-    local book = assert(Edit.readBook("/u.epub"))
-    local _, batch = Edit.applyRule(book, RULE, { ["1:2"] = true })
-    eq(book.entries[1].content, "<p>Foo. Lin. Foo.</p>")
-    local keys, matched = Edit.matchRecords(book, RULE, { batch })
-    eq(matched, 1)
-    Edit.applyRule(book, Edit.reverse(RULE), keys)
-    eq(book.entries[1].content, "<p>Foo. Foo. Foo.</p>")
+test("partial change back keeps the rest undoable", function()
+    local c = "<p>Foo. Foo. Foo.</p>"
+    local book = openBook(c, "<p>x</p>", PLAIN_TOC)
+    local _, batch = apply(book, { rule = RULE })
+    local n, _, left = changeBack(book, RULE, { batch }, { [CH1 .. ":2"] = true })
+    eq(n, 1); eq(text(CH1), "<p>Lin. Foo. Lin.</p>"); eq(#left.recs, 2)
+    n = changeBack(book, RULE, { left })
+    eq(n, 2); eq(text(CH1), c)
+end)
+
+test("undo restores the original capitals and line breaks", function()
+    local c = "<p>azure sect, AZURE\nSECT, Azure Sect</p>"
+    local rule = { find = "Azure Sect", replace = "Clan", case_sensitive = false }
+    local book = openBook(c, "<p>x</p>", PLAIN_TOC)
+    local _, batch = apply(book, { rule = rule })
+    eq(text(CH1), "<p>Clan, Clan, Clan</p>")
+    changeBack(book, rule, { batch })
+    eq(text(CH1), c)
+end)
+
+test("undo when the old term contains the new one", function()
+    local c = "<p>Lin Feng Feng, Lin Feng and Lin</p>"
+    local rule = { find = "Lin Feng", replace = "Lin" }
+    local book = openBook(c, "<p>x</p>", PLAIN_TOC)
+    local n, batch = apply(book, { rule = rule })
+    eq(n, 2)
+    local n2 = changeBack(book, rule, { batch })
+    eq(n2, 2); eq(text(CH1), c)
+end)
+
+test("switching some places to another term splits the history", function()
+    local c = "<p>foo. Foo. Foo.</p>"
+    local rule = { find = "Foo", replace = "Lin", case_sensitive = false }
+    local book = openBook(c, "<p>x</p>", PLAIN_TOC)
+    local _, batch = apply(book, { rule = rule })
+    local n, _, left, switched = changeBack(book, rule, { batch }, { [CH1 .. ":1"] = true }, "Fan")
+    eq(n, 1); eq(text(CH1), "<p>Fan. Lin. Lin.</p>")
+    changeBack(book, { find = "Foo", replace = "Fan", case_sensitive = false }, { switched })
+    changeBack(book, rule, { left })
+    eq(text(CH1), c)
+end)
+
+test("removals can be changed back", function()
+    local c1 = "<p>He left!visit a.com now</p><p>visit b(c).com now</p><p>visit b(c).com now</p>"
+    local c2 = "<p>visit d.com nowvisit e.com now</p>"
+    local rule = { find = "visit * now", replace = "", wildcard = true, whole_word = false }
+    local book = openBook(c1, c2, PLAIN_TOC)
+    local n, batch = apply(book, { rule = rule })
+    eq(n, 5); eq(text(CH1), "<p>He left!</p><p></p><p></p>"); eq(text(CH2), "<p></p>")
+    local n2, found = changeBack(book, rule, { batch })
+    eq(n2, 5); eq(found.unmatched, 0)
+    eq(text(CH1), c1); eq(text(CH2), c2)
+end)
+
+test("wildcard replacement restores each original", function()
+    local c = "<p>by a.com and by b.com</p>"
+    local rule = { find = "by *", replace = "X", wildcard = true }
+    local book = openBook(c, "<p>x</p>", PLAIN_TOC)
+    local _, batch = apply(book, { rule = rule })
+    eq(text(CH1), "<p>X and X</p>")
+    changeBack(book, rule, { batch })
+    eq(text(CH1), c)
+end)
+
+test("history from v0.2.0 still works", function()
+    local book = openBook("<p>Lin and Lin met.</p>", "<p>x</p>", PLAIN_TOC)
+    local old = { counts = { [CH1] = 2 }, recs = { { p = CH1, i = 2, b = "<p>Lin and ", a = " met.</p>" } } }
+    local n = changeBack(book, RULE, { old })
+    eq(n, 1); eq(text(CH1), "<p>Lin and Foo met.</p>")
+end)
+
+test("re-applying to a fresh copy replaces stale history", function()
+    local book = openBook("<p>Foo Foo</p>", "<p>x</p>", PLAIN_TOC)
+    local _, first = apply(book, { rule = RULE })
+    book = openBook("<p>Foo Foo</p>", "<p>x</p>", PLAIN_TOC)
+    local _, second = apply(book, { rule = RULE })
+    local merged = Edit.mergeHistory({ first }, second)
+    eq(#merged, 1)
+    local n, found = changeBack(book, RULE, merged)
+    eq(n, 2); eq(found.unmatched, 0)
+end)
+
+test("places in chapters that are gone are reported", function()
+    local book = openBook("<p>x</p>", "<p>x</p>", PLAIN_TOC)
+    local found = assert(Edit.findPlaces(book, RULE, { { all = { gone = 4 }, counts = {}, recs = {} } }))
+    eq(found.unmatched, 4)
 end)
 
 -- ---------------------------------------------------------------- files
@@ -362,9 +503,11 @@ test("copyFile and backupOnce", function()
     real_remove(base)
     local src = base .. "-book.epub"
     local f = assert(io.open(src, "wb")); f:write("original"); f:close()
-    assert(Edit.backupOnce(src))
+    local ok, made = Edit.backupOnce(src)
+    eq(ok, true); eq(made, true)
     f = assert(io.open(src, "wb")); f:write("edited"); f:close()
-    assert(Edit.backupOnce(src)) -- must not overwrite the first backup
+    ok, made = Edit.backupOnce(src)
+    eq(ok, true); eq(made, false) -- must not overwrite the first backup
     f = assert(io.open(Edit.backupPath(src), "rb")); eq(f:read("*a"), "original"); f:close()
     real_remove(src); real_remove(Edit.backupPath(src))
 end)

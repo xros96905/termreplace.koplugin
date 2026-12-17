@@ -26,6 +26,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y luajit
           luajit tests/test_epubedit.lua
+          luajit tests/test_flow.lua
 
       - name: Package
         run: zip -r termreplace.koplugin.zip termreplace.koplugin -x '*/.*'

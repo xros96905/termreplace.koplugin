@@ -36,6 +36,8 @@ local Picker = require("termreplace_picker")
 local GLOSSARY_KEY = "termreplace_glossary"
 local BACKUP_KEY = "termreplace_backup" -- global default, off
 local HISTORY_FILE = "termreplace_history.lua"
+local SNAPSHOT_KEY = "backup_snapshot" -- glossary and history as they were at backup time
+local LIST_LIMIT = 3000 -- more places than this can't be listed
 
 -- Survives the plugin re-instantiation done by reloadDocument().
 -- file path -> { from = old hash sidecar dir, to = new hash sidecar dir }
@@ -91,18 +93,18 @@ local function progressText(label, pct)
         string.format("%3d", pct), _("Tap to stop"))
 end
 
---- Shows a progress message (inside Trapper:wrap) and returns the callback
---- for readBook/writeBook. The callback returns false when the user stops.
-function TermReplace:progress(label)
-    local last = 0
+--- Shows a progress message (inside Trapper:wrap) and returns the callback for
+--- the Edit functions. The callback returns false when the user stops.
+-- Each update costs 100 ms plus a screen refresh, so at most one per second.
+local function progress(label)
+    local last_time = os.time()
     Trapper:info(progressText(label, 0))
     return function(done, total)
+        local now = os.time()
+        if now == last_time then return true end
+        last_time = now
         local pct = total > 0 and math.floor(done * 100 / total) or 100
-        if pct >= last + 5 or (pct == 100 and last < 100) then
-            last = pct
-            return Trapper:info(progressText(label, pct), true)
-        end
-        return true
+        return Trapper:info(progressText(label, pct), true)
     end
 end
 
@@ -110,8 +112,18 @@ function TermReplace:closeMenu()
     self.ui:handleEvent(Event:new("CloseReaderMenu"))
 end
 
+local function isRemoval(rule)
+    return (rule.replace or "") == ""
+end
+
 local function ruleLabel(rule)
+    if isRemoval(rule) then return T(_("Remove “%1”"), rule.find) end
     return T("“%1” → “%2”", rule.find, rule.replace)
+end
+
+-- Entries that can't simply be applied everywhere.
+local function needsReview(rule)
+    return rule.partial or rule.wildcard
 end
 
 local function placesText(n)
@@ -138,6 +150,7 @@ local function sameRule(a, b)
     return a.find == b.find and a.replace == b.replace
         and (a.case_sensitive ~= false) == (b.case_sensitive ~= false)
         and (a.whole_word ~= false) == (b.whole_word ~= false)
+        and (a.wildcard or false) == (b.wildcard or false)
 end
 
 local id_counter = 0
@@ -155,16 +168,19 @@ function TermReplace:history()
     return self._history
 end
 
---- A copy of the entry's batches (matchRecords marks the records it matches).
+--- The batches stored for a glossary entry (don't modify them).
 function TermReplace:getHistory(id)
-    local list = id and self:history():readSetting(id)
-    return list and util.tableDeepCopy(list) or nil
+    return id and self:history():readSetting(id) or nil
 end
 
 function TermReplace:setHistory(id, batches)
     local h = self:history()
-    if batches and #batches > 0 then
-        h:saveSetting(id, batches)
+    local list = {}
+    for _, b in ipairs(batches or {}) do
+        if not Edit.batchIsEmpty(b) then list[#list + 1] = b end
+    end
+    if #list > 0 then
+        h:saveSetting(id, list)
     else
         h:delSetting(id)
     end
@@ -185,17 +201,14 @@ function TermReplace:recordRule(rule, batch, partial)
             replace = rule.replace,
             whole_word = rule.whole_word ~= false,
             case_sensitive = rule.case_sensitive ~= false,
+            wildcard = rule.wildcard or nil,
         }
         table.insert(glossary, entry)
     end
     entry.id = entry.id or newId()
     if partial then entry.partial = true end
     self:saveGlossary(glossary)
-    if batch and #batch.recs > 0 then
-        local batches = self:getHistory(entry.id) or {}
-        table.insert(batches, batch)
-        self:setHistory(entry.id, batches)
-    end
+    self:setHistory(entry.id, Edit.mergeHistory(self:getHistory(entry.id), batch))
 end
 
 function TermReplace:removeEntry(entry)
@@ -210,44 +223,83 @@ function TermReplace:removeEntry(entry)
     if entry.id then self:setHistory(entry.id, nil) end
 end
 
--- ---------------------------------------------------------------------------
--- Reading and writing the book (call inside Trapper:wrap)
--- ---------------------------------------------------------------------------
-
-function TermReplace:readBook()
-    Trapper:setPausedText(_("Stop searching this book?"), _("Stop"), _("Continue"))
-    local ok, book, err = pcall(Edit.readBook, self.ui.document.file, self:progress(_("Searching this book…")))
-    if not ok then book, err = nil, book end
-    if not book then
-        Trapper:clear()
-        if err == Edit.STOPPED then
-            info(_("Stopped."), 2)
-        else
-            showError(_("Couldn't read this book."), err)
-        end
+--- Remembers the glossary and history next to a new backup, so that restoring
+--- it also brings back the entries that were already applied by then.
+function TermReplace:saveSnapshot()
+    local glossary = util.tableDeepCopy(self:getGlossary())
+    local history = {}
+    for _, g in ipairs(glossary) do
+        if g.id then history[g.id] = self:getHistory(g.id) end
     end
-    return book
+    local h = self:history()
+    h:saveSetting(SNAPSHOT_KEY, { glossary = glossary, history = history })
+    h:flush()
 end
 
---- Writes the changed book, runs after() on success, then reloads it.
+function TermReplace:restoreSnapshot()
+    for _, g in ipairs(self:getGlossary()) do
+        if g.id then self:setHistory(g.id, nil) end
+    end
+    local snapshot = self:history():readSetting(SNAPSHOT_KEY)
+    if snapshot then
+        for id, batches in pairs(snapshot.history) do self:setHistory(id, batches) end
+    end
+    self:saveGlossary(snapshot and util.tableDeepCopy(snapshot.glossary) or {})
+end
+
+-- ---------------------------------------------------------------------------
+-- Searching and changing the book (call inside Trapper:wrap)
+-- ---------------------------------------------------------------------------
+
+--- Runs fn(book, progress) with a progress message.
+-- fn returns a first value that is nil on failure, then the error.
+-- @return what fn returned, or nil after telling the user what went wrong
+function TermReplace:search(fn)
+    Trapper:setPausedText(_("Stop searching this book?"), _("Stop"), _("Continue"))
+    local ok, a, b = pcall(function()
+        local on_progress = progress(_("Searching this book…"))
+        local book, err = Edit.inspect(self.ui.document.file)
+        if not book then return nil, err end
+        return fn(book, on_progress)
+    end)
+    Trapper:clear()
+    if ok and a then return a, b end
+    local err = b
+    if not ok then err = a end
+    if err == Edit.STOPPED then
+        info(_("Stopped."), 2)
+    else
+        showError(_("Couldn't read this book."), err)
+    end
+end
+
+--- Runs fn(book, progress), which rewrites the book, then after(...) with what
+--- it returned, and reloads the book.
 -- opts.backup: copy the original to <book>.orig first (only once per book)
-function TermReplace:writeBook(book, opts, after)
+function TermReplace:change(opts, fn, after)
     local file = self.ui.document.file
     if opts.backup then
         Trapper:info(_("Making a backup of the original book…"))
-        local ok, err = Edit.backupOnce(file)
+        local ok, made = Edit.backupOnce(file)
         if not ok then
             Trapper:clear()
-            showError(_("Couldn't make a backup. The book wasn't changed."), err)
+            showError(_("Couldn't make a backup. The book wasn't changed."), made)
             return
         end
+        if made then self:saveSnapshot() end
     end
     Trapper:setPausedText(_("Stop updating this book?\nIt will be left as it was."), _("Stop"), _("Continue"))
     local old_hash_dir = self:currentHashSidecarDir()
-    local pok, ok, err = pcall(Edit.writeBook, book, file, self:progress(_("Updating this book…")))
-    if not pok then ok, err = false, ok end
+    local ok, a, b, c = pcall(function()
+        local on_progress = progress(_("Updating this book…"))
+        local book, err = Edit.inspect(file)
+        if not book then return nil, err end
+        return fn(book, on_progress)
+    end)
     Trapper:clear()
-    if not ok then
+    if not (ok and a) then
+        local err = b
+        if not ok then err = a end
         if err == Edit.STOPPED then
             info(_("Stopped. The book wasn't changed."), 3)
         else
@@ -255,7 +307,7 @@ function TermReplace:writeBook(book, opts, after)
         end
         return
     end
-    if after then after() end
+    after(a, b, c)
     self:rememberHashSidecarMove(file, old_hash_dir)
     UIManager:nextTick(function() self:reload() end)
 end
@@ -283,7 +335,7 @@ function TermReplace:showReplaceDialog(find_text, replace_text)
             {
                 description = _("Replace with"),
                 text = replace_text or "",
-                hint = _("New term"),
+                hint = _("New term (leave empty to remove)"),
             },
         },
         buttons = {
@@ -301,7 +353,7 @@ function TermReplace:showReplaceDialog(find_text, replace_text)
                     callback = function()
                         local fields = dialog:getFields()
                         local find, replace = fields[1], fields[2]
-                        if find == "" then
+                        if find:gsub("[%s*]", "") == "" then
                             info(_("Enter the term to find."), 2)
                             return
                         end
@@ -315,6 +367,7 @@ function TermReplace:showReplaceDialog(find_text, replace_text)
                             replace = replace,
                             whole_word = checks.whole_word.checked,
                             case_sensitive = checks.case.checked,
+                            wildcard = checks.wildcard.checked and find:find("*", 1, true) ~= nil or nil,
                         }, {
                             choose = checks.choose.checked,
                             backup = checks.backup.checked,
@@ -330,45 +383,85 @@ function TermReplace:showReplaceDialog(find_text, replace_text)
     end
     addCheck("whole_word", _("Whole word only"), true)
     addCheck("case", _("Match case"), true)
+    addCheck("wildcard", _("Use * for any text"), false)
     addCheck("choose", _("Choose places to change"), false)
     addCheck("backup", _("Keep a backup of the original book"), G_reader_settings:isTrue(BACKUP_KEY))
     UIManager:show(dialog)
     dialog:onShowKeyboard()
 end
 
+local function tooManyText(total)
+    return T(_("There are %1 places, too many to list. Use a longer term to see them one by one."), total)
+end
+
 --- opts.choose: open the picker; opts.backup: back up this time
+-- Terms with a * always show what was found, grouped by text: a * can match
+-- real story text.
 function TermReplace:startReplace(rule, opts)
     Trapper:wrap(function()
-        local book = self:readBook()
-        if not book then return end
-        local occs = Edit.scan(book, rule, { snippets = opts.choose })
-        local existing = (rule.replace ~= "") and #Edit.scan(book, Edit.reverse(rule)) or 0
-        Trapper:clear()
-        if #occs == 0 then
+        local res = self:search(function(book, on_progress)
+            return Edit.scan(book, rule, {
+                list = opts.choose and not rule.wildcard,
+                variants = rule.wildcard,
+                limit = LIST_LIMIT,
+            }, on_progress)
+        end)
+        if not res then return end
+        if res.total == 0 then
             info(T(_("“%1” doesn't appear in this book."), rule.find))
             return
         end
-        if opts.choose then
+        if rule.wildcard then
+            if res.too_many then
+                info(_("This matches too many different texts. Use more words around the *."))
+                return
+            end
+            local all, counts = {}, {}
+            for _, v in ipairs(res.variants) do
+                all[v.key] = true
+                counts[v.key] = v.count
+                v.label = placesText(v.count)
+            end
+            Picker.show{
+                title = _("Texts found (%1 of %2)"),
+                apply_text = isRemoval(rule) and _("Remove selected (%1)") or _("Replace selected (%1)"),
+                occurrences = res.variants,
+                preselected = all,
+                on_done = function(texts)
+                    local n = 0
+                    for text in pairs(texts) do n = n + counts[text] end
+                    self:confirmReplace({ rule = rule, texts = texts }, n, res, opts)
+                end,
+            }
+        elseif res.occs then
             Picker.show{
                 title = _("Choose places (%1 of %2)"),
-                apply_text = _("Replace selected (%1)"),
-                occurrences = occs,
+                apply_text = isRemoval(rule) and _("Remove selected (%1)") or _("Replace selected (%1)"),
+                occurrences = res.occs,
                 on_done = function(keys, n)
-                    self:confirmReplace(book, rule, keys, n, #occs, existing, opts)
+                    self:confirmReplace({ rule = rule, keys = keys }, n, res, opts)
                 end,
             }
         else
-            self:confirmReplace(book, rule, nil, #occs, #occs, existing, opts)
+            self:confirmReplace({ rule = rule }, res.total, res, opts)
         end
     end)
 end
 
-function TermReplace:confirmReplace(book, rule, keys, n, total, existing, opts)
-    local lines = { ruleLabel(rule), "" }
-    if n == total then
-        table.insert(lines, T(_("This changes %1 in this book."), placesText(n)))
+function TermReplace:confirmReplace(change, n, res, opts)
+    local rule, total, existing = change.rule, res.total, res.existing
+    local removal = isRemoval(rule)
+    local lines = { removal and ruleLabel(rule) .. "?" or ruleLabel(rule), "" }
+    if n < total then
+        table.insert(lines, T(removal and _("This removes %1 of %2 in this book.") or _("This changes %1 of %2 in this book."),
+            n, placesText(total)))
     else
-        table.insert(lines, T(_("This changes %1 of the %2 places in this book."), placesText(n), total))
+        table.insert(lines, T(removal and _("This removes %1 in this book.") or _("This changes %1 in this book."),
+            placesText(n)))
+    end
+    if res.too_many then
+        table.insert(lines, "")
+        table.insert(lines, tooManyText(total))
     end
     if existing > 0 then
         table.insert(lines, "")
@@ -377,20 +470,22 @@ function TermReplace:confirmReplace(book, rule, keys, n, total, existing, opts)
             "“%2” already appears %1 times in this book. Those stay as they are if you change this back later.",
             existing), existing, rule.replace))
     end
-    table.insert(lines, "")
     if opts.backup then
+        table.insert(lines, "")
         table.insert(lines, _("A backup of the original book will be kept."))
     elseif not Edit.fileExists(Edit.backupPath(self.ui.document.file)) then
+        table.insert(lines, "")
         table.insert(lines, _("The book is changed directly (no backup)."))
     end
     UIManager:show(ConfirmBox:new{
         text = table.concat(lines, "\n"),
-        ok_text = _("Replace"),
+        ok_text = removal and _("Remove") or _("Replace"),
         ok_callback = function()
             wrapLater(function()
-                local _count, batch = Edit.applyRule(book, rule, keys)
-                self:writeBook(book, opts, function()
-                    self:recordRule(rule, batch, n < total)
+                self:change(opts, function(book, on_progress)
+                    return Edit.apply(book, { change }, true, on_progress)
+                end, function(_counts, batches)
+                    self:recordRule(rule, batches[1], n < total)
                 end)
             end)
         end,
@@ -405,137 +500,124 @@ local function defaultOpts()
     return { backup = G_reader_settings:isTrue(BACKUP_KEY) }
 end
 
---- Applies the target rule to the selected places and keeps the history in step.
--- target is the reverse rule to change back, or (find = new term,
--- replace = other term) to switch terms.
-function TermReplace:applyToRecorded(book, entry, batches, target, sel, on_written)
+--- Changes the places of an entry back, or to new_term.
+-- keys: the places chosen in the picker (nil: exactly the places found)
+-- all_places: no occurrence of the entry's new term is left afterwards
+function TermReplace:changeEntry(entry, found, keys, all_places, new_term)
     wrapLater(function()
-        local _count, new_batch = Edit.applyRule(book, target, sel)
-        self:writeBook(book, defaultOpts(), function()
-            local remaining = {}
-            for _, b in ipairs(batches or {}) do
-                local recs = {}
-                for _, r in ipairs(b.recs) do
-                    if not (r.key and sel[r.key]) then
-                        r.key = nil
-                        recs[#recs + 1] = r
-                    end
-                end
-                if #recs > 0 then remaining[#remaining + 1] = { counts = b.counts, recs = recs } end
+        self:change(defaultOpts(), function(book, on_progress)
+            return Edit.changePlaces(book, entry, found, keys, new_term, on_progress)
+        end, function(_count, left, switched)
+            if new_term then
+                self:recordRule({
+                    find = entry.find, replace = new_term, wildcard = entry.wildcard,
+                    whole_word = entry.whole_word, case_sensitive = entry.case_sensitive,
+                }, switched, entry.partial or not all_places)
             end
-            on_written(remaining, new_batch)
+            -- without history, places may remain that we know nothing about
+            local known = entry.id and self:getHistory(entry.id) ~= nil
+            if all_places or (known and Edit.batchIsEmpty(left)) then
+                self:removeEntry(entry)
+            elseif known then
+                self:setHistory(entry.id, { left })
+            end
         end)
     end)
 end
 
 --- Finds the places the entry changed and asks what to do with them.
--- mode "back": change them back to entry.find
--- mode "switch": change them to new_term
-function TermReplace:withRecordedPlaces(entry, mode, new_term)
-    if (entry.replace or "") == "" then
-        info(_("This replacement removed the term, so its places can't be found again."))
+-- new_term nil: change them back to entry.find
+function TermReplace:withRecordedPlaces(entry, new_term)
+    local batches = self:getHistory(entry.id) or {}
+    -- removed text can't be listed, and a term with * isn't a text to go back to
+    local can_choose = not isRemoval(entry) and not entry.wildcard
+    if #batches == 0 and not can_choose then
+        info(_("The exact places of this entry aren't available, so it can't be changed back."))
         return
     end
-    local target = mode == "back" and Edit.reverse(entry) or {
-        find = entry.replace, replace = new_term,
-        whole_word = entry.whole_word, case_sensitive = entry.case_sensitive,
-    }
-    local batches = entry.id and self:getHistory(entry.id)
 
-    local function done(remaining, new_batch)
-        if mode == "back" then
-            if #remaining == 0 then
-                self:removeEntry(entry)
-            else
-                self:setHistory(entry.id, remaining)
-            end
-        else
-            -- the entry now reads find → new_term, with the new places
-            local glossary = self:getGlossary()
-            for _, g in ipairs(glossary) do
-                if (entry.id and g.id == entry.id) or (not entry.id and sameRule(g, entry)) then
-                    g.replace = new_term
-                    g.id = g.id or newId()
-                    entry.id = g.id
-                end
-            end
-            self:saveGlossary(glossary)
-            local list = remaining
-            if #new_batch.recs > 0 then table.insert(list, new_batch) end
-            self:setHistory(entry.id, list)
-        end
-    end
-
-    local title = mode == "back" and _("Change back (%1 of %2)") or _("Change term (%1 of %2)")
-    local apply_text = mode == "back" and _("Change back selected (%1)") or _("Change selected (%1)")
-
-    Trapper:wrap(function()
-        local book = self:readBook()
-        if not book then return end
-
-        local function openPicker(preselected)
-            local occs = Edit.scan(book, Edit.reverse(entry), { snippets = true })
-            Trapper:clear()
-            if #occs == 0 then
+    local function openPicker(found)
+        Trapper:wrap(function()
+            local res = self:search(function(book, on_progress)
+                return Edit.scan(book, Edit.reverse(entry),
+                    { list = true, limit = LIST_LIMIT, skip_existing = true }, on_progress)
+            end)
+            if not res then return end
+            if res.total == 0 then
                 info(T(_("“%1” doesn't appear in this book any more."), entry.replace))
                 return
             end
+            if not res.occs then
+                info(tooManyText(res.total))
+                return
+            end
+            local preselected = {}
+            for _, o in ipairs(res.occs) do
+                if Edit.isPlace(found, o.path, o.n) then preselected[o.key] = true end
+            end
             Picker.show{
-                title = title,
-                apply_text = apply_text,
-                occurrences = occs,
+                title = new_term and _("Change term (%1 of %2)") or _("Change back (%1 of %2)"),
+                apply_text = new_term and _("Change selected (%1)") or _("Change back selected (%1)"),
+                occurrences = res.occs,
                 preselected = preselected,
-                on_done = function(sel)
-                    self:applyToRecorded(book, entry, batches, target, sel, done)
+                on_done = function(keys, n)
+                    self:changeEntry(entry, found, keys, n == res.total, new_term)
                 end,
             }
-        end
+        end)
+    end
 
-        if not batches or #batches == 0 then
-            Trapper:clear()
+    Trapper:wrap(function()
+        local found = self:search(function(book, on_progress)
+            return Edit.findPlaces(book, entry, batches, on_progress)
+        end)
+        if not found then return end
+        if found.matched == 0 then
+            if not can_choose then
+                info(_("The places couldn't be found, because the text around them changed."))
+                return
+            end
             UIManager:show(InfoMessage:new{
-                text = _("This replacement was made by an older version of Term replace, which didn't remember the exact places. Choose them in the list that follows."),
+                text = #batches == 0
+                    and _("The exact places of this entry aren't available. Choose them in the list that follows.")
+                    or _("The places couldn't be found automatically, because the text around them changed. Choose them in the list that follows."),
                 dismiss_callback = function()
-                    Trapper:wrap(function() openPicker(nil) end)
-                end,
-            })
-            return
-        end
-
-        local keys, matched, unmatched = Edit.matchRecords(book, entry, batches)
-        Trapper:clear()
-        if matched == 0 then
-            UIManager:show(InfoMessage:new{
-                text = _("The places couldn't be found automatically, because the text around them changed. Choose them in the list that follows."),
-                dismiss_callback = function()
-                    Trapper:wrap(function() openPicker(nil) end)
+                    UIManager:nextTick(function() openPicker(found) end)
                 end,
             })
             return
         end
         local text
-        if mode == "back" then
-            text = T(_("Change %1 back to “%2”?"), placesText(matched), entry.find)
+        if new_term then
+            text = T(_("Change %1 from “%2” to “%3”?"), placesText(found.matched), entry.replace, new_term)
+        elseif isRemoval(entry) then
+            text = T(_("Put back the text removed from %1?"), placesText(found.matched))
         else
-            text = T(_("Change %1 from “%2” to “%3”?"), placesText(matched), entry.replace, new_term)
+            text = T(_("Change %1 back to “%2”?"), placesText(found.matched), entry.find)
         end
-        if unmatched > 0 then
+        if found.unmatched > 0 then
             text = text .. "\n\n" .. T(N_(
                 "1 place couldn't be found automatically, because the text around it changed.",
                 "%1 places couldn't be found automatically, because the text around them changed.",
-                unmatched), unmatched)
+                found.unmatched), found.unmatched)
         end
-        UIManager:show(MultiConfirmBox:new{
-            text = text,
-            choice1_text = _("Choose places"),
-            choice1_callback = function()
-                Trapper:wrap(function() openPicker(keys) end)
-            end,
-            choice2_text = mode == "back" and _("Change back") or _("Change"),
-            choice2_callback = function()
-                self:applyToRecorded(book, entry, batches, target, keys, done)
-            end,
-        })
+        local ok_text = new_term and _("Change") or _("Change back")
+        local function apply()
+            self:changeEntry(entry, found, nil, found.matched == found.total, new_term)
+        end
+        if can_choose and found.total <= LIST_LIMIT then
+            UIManager:show(MultiConfirmBox:new{
+                text = text,
+                choice1_text = _("Choose places"),
+                choice1_callback = function()
+                    UIManager:nextTick(function() openPicker(found) end)
+                end,
+                choice2_text = ok_text,
+                choice2_callback = apply,
+            })
+        else
+            UIManager:show(ConfirmBox:new{ text = text, ok_text = ok_text, ok_callback = apply })
+        end
     end)
 end
 
@@ -561,7 +643,7 @@ function TermReplace:askNewTerm(entry)
                             return
                         end
                         UIManager:close(dialog)
-                        self:withRecordedPlaces(entry, "switch", term)
+                        self:withRecordedPlaces(entry, term)
                     end,
                 },
             },
@@ -580,36 +662,34 @@ function TermReplace:reapply(entry)
 end
 
 function TermReplace:reapplyAll()
-    local rules, skipped = {}, 0
+    local changes, skipped = {}, 0
     for _, g in ipairs(self:getGlossary()) do
-        if g.partial then skipped = skipped + 1 else rules[#rules + 1] = g end
+        if needsReview(g) then skipped = skipped + 1 else changes[#changes + 1] = { rule = g } end
     end
     local skipped_note = skipped > 0 and T(N_(
-        "1 entry that changed only some places was skipped. Re-apply it on its own to choose its places.",
-        "%1 entries that changed only some places were skipped. Re-apply them one by one to choose their places.",
+        "1 entry was skipped, because you need to choose what it changes. Re-apply it on its own.",
+        "%1 entries were skipped, because you need to choose what they change. Re-apply them one by one.",
         skipped), skipped) or nil
-    if #rules == 0 then
+    if #changes == 0 then
         info(skipped_note or _("The glossary is empty."))
         return
     end
     Trapper:wrap(function()
-        local book = self:readBook()
-        if not book then return end
-        local counts, batches, total = {}, {}, 0
-        for i, r in ipairs(rules) do
-            counts[i], batches[i] = Edit.applyRule(book, r)
-            total = total + counts[i]
-        end
-        Trapper:clear()
+        local counts = self:search(function(book, on_progress)
+            return Edit.apply(book, changes, false, on_progress)
+        end)
+        if not counts then return end
+        local total = 0
+        for _, n in ipairs(counts) do total = total + n end
         if total == 0 then
             info(_("Nothing to change: every term in the glossary has already been replaced in this book.")
                 .. (skipped_note and ("\n\n" .. skipped_note) or ""))
             return
         end
         local lines = { T(_("Apply the glossary to this book? This changes %1."), placesText(total)), "" }
-        for i, r in ipairs(rules) do
+        for i, change in ipairs(changes) do
             if counts[i] > 0 then
-                table.insert(lines, T("%1: %2", ruleLabel(r), placesText(counts[i])))
+                table.insert(lines, T("%1: %2", ruleLabel(change.rule), placesText(counts[i])))
             end
         end
         if skipped_note then
@@ -621,9 +701,11 @@ function TermReplace:reapplyAll()
             ok_text = _("Apply"),
             ok_callback = function()
                 wrapLater(function()
-                    self:writeBook(book, defaultOpts(), function()
-                        for i, r in ipairs(rules) do
-                            if counts[i] > 0 then self:recordRule(r, batches[i]) end
+                    self:change(defaultOpts(), function(book, on_progress)
+                        return Edit.apply(book, changes, true, on_progress)
+                    end, function(done, batches)
+                        for i, change in ipairs(changes) do
+                            if done[i] > 0 then self:recordRule(change.rule, batches[i]) end
                         end
                     end)
                 end)
@@ -698,9 +780,10 @@ function TermReplace:showEntryActions(index)
     local entry = self:getGlossary()[index]
     if not entry then return end
     local dialog
-    local function btn(text, fn)
+    local function btn(text, fn, enabled)
         return {
             text = text,
+            enabled = enabled ~= false,
             callback = function()
                 UIManager:close(dialog)
                 self:closeMenu()
@@ -712,11 +795,11 @@ function TermReplace:showEntryActions(index)
         title = ruleLabel(entry) .. (entry.partial and ("\n" .. _("(only some places)")) or ""),
         buttons = {
             {
-                btn(_("Change back"), function() self:withRecordedPlaces(entry, "back") end),
+                btn(_("Change back"), function() self:withRecordedPlaces(entry) end),
                 btn(_("Re-apply"), function() self:reapply(entry) end),
             },
             {
-                btn(_("Use another term…"), function() self:askNewTerm(entry) end),
+                btn(_("Use another term…"), function() self:askNewTerm(entry) end, not isRemoval(entry)),
                 btn(_("Forget"), function()
                     self:removeEntry(entry)
                     info(_("Removed from the glossary. The book text was not changed."), 3)
@@ -794,7 +877,7 @@ end
 function TermReplace:confirmRestore()
     local file = self.ui.document.file
     UIManager:show(ConfirmBox:new{
-        text = _("Put the backed-up original book back? Every replacement made since the backup is undone, and the glossary is cleared."),
+        text = _("Put the backed-up original book back? Every replacement made since the backup is undone."),
         ok_text = _("Restore"),
         ok_callback = function()
             local old_hash_dir = self:currentHashSidecarDir()
@@ -803,10 +886,7 @@ function TermReplace:confirmRestore()
                 showError(_("Couldn't restore the book."), err)
                 return
             end
-            for _, g in ipairs(self:getGlossary()) do
-                if g.id then self:setHistory(g.id, nil) end
-            end
-            self:saveGlossary({})
+            self:restoreSnapshot()
             self:rememberHashSidecarMove(file, old_hash_dir)
             self:reload()
         end,

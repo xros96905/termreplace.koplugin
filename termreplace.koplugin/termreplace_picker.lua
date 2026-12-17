@@ -22,9 +22,11 @@ local Picker = {}
 
 local CHECKED, UNCHECKED = "✓ ", "□ "
 
+-- Rows are places, or the distinct texts a term with * matched.
+
 --- Shows the picker.
 -- args.title        template, %1 = selected count, %2 = total (e.g. "Choose places (%1 of %2)")
--- args.occurrences  from termreplace_epubedit.scan(..., { snippets = true })
+-- args.occurrences  { { key, text, label } } from termreplace_epubedit.scan
 -- args.preselected  set of occurrence keys ticked at start (nil = none)
 -- args.apply_text   template for the apply button, %1 = selected count
 -- args.on_done(selected_keys_set, count)
