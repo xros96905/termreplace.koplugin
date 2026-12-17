@@ -20,35 +20,60 @@ tap Term replace, choose **Match with URL**, and enter owner `xros96905` and rep
 ## Use
 
 - **Replace a term:** in an EPUB, long-press (or select) the term and tap **Replace term…**.
-  Enter the new term and choose **Whole word only** and **Match case** (both on by default).
-  Tap **Preview** to see how many matches there are, then **Replace**. The book reloads at
-  the same place.
+  Type the new term and tap **Preview**. It tells you how many places in this book will
+  change, and nothing is written until you tap **Replace**. The book then reloads at the
+  same page. The dialog has these options:
+  - **Whole word only** and **Match case**: both on by default.
+  - **Choose places to change**: shows every place where the term appears, with its sentence
+    and its position in the book, so you can pick which ones to change (see below).
+  - **Keep a backup of the original book**: applies to this change only. Its default comes
+    from the menu setting.
+- **Choosing places:** tap a place to tick or untick it. Tap one place, then long-press another
+  to give everything in between the same state. The ☰ button at the top left has
+  **Select all**, **Select none**, **Invert selection**, **Select range…** and the button that
+  applies your choice.
+- **Progress:** reading and rewriting a book shows a progress bar. Tap it to stop. If you stop,
+  the book stays exactly as it was.
 - **Glossary:** every replacement is saved for that book. Open it from
-  **Typeset (document) menu → Term replace → Glossary**. Tap an entry to **Undo in book**,
-  **Re-apply** it, **Edit** it or **Forget** it.
-- **Re-apply whole glossary:** useful after you replace the book with an updated download.
-- **Keep backup of original (.orig):** off by default. When it is on, the first edit of a book
-  copies it to `<book>.epub.orig`, and **Restore original** puts it back.
+  **Typeset (document) menu → Term replace → Glossary** and tap an entry:
+  - **Change back**: undoes only the places this replacement changed. Places where the new
+    term was already in the book stay as they were. If the text around some places has
+    changed since then, you're told how many couldn't be found, and you can pick them from
+    the list.
+  - **Re-apply**: replaces the term again, for example after you download an updated copy of
+    the book. For entries that changed only some places, it opens the list instead.
+  - **Use another term…**: changes the places this replacement made to a different term.
+  - **Forget**: removes the entry. The book isn't changed.
+- **Re-apply whole glossary:** applies every entry at once. Entries that changed only some
+  places are skipped.
+- **Keep a backup of the original book** (menu setting, off by default): when it's on, the
+  first change to a book copies it to `<book>.epub.orig`, and **Restore original** puts it back.
 
 ## How it works
 
 KOReader can't swap text while it displays a book, so the plugin edits the EPUB file:
-it unpacks the book in memory, replaces text only between tags (never in tags, attributes,
-comments, scripts or styles), writes the new EPUB to a temporary file, checks it, and then
-renames it over the original. A failed write leaves the book untouched.
+it unpacks the book's text in memory, replaces text only between tags (never in tags,
+attributes, comments, scripts or styles), writes the new EPUB to a temporary file, checks it,
+and then renames it over the original. A failed or stopped write leaves the book untouched.
+
+To make **Change back** precise without adding any markup to the book, the plugin remembers
+each changed place by the text around it. This is stored in `termreplace_history.lua` in the
+book's metadata folder (`.sdr`).
 
 ## Limitations
 
 - EPUB only. DRM-protected books can't be edited.
-- A term split across markup (for example `Li<i>n</i>`) or written with numeric
-  entities (`&#8217;`) won't match.
+- A term split across markup (for example `Li<i>n</i>`) won't match.
 - Highlights and bookmarks inside paragraphs that changed can move by a few characters.
-- Without a backup, the only way to undo is **Undo in book**, which replaces the new term
-  back. If the new term already appeared in the book before, those places change too. The
-  preview warns you when this is the case.
+- **Change back** can't find a place again when both the text around it and the number of times
+  the term appears in that chapter have changed. You're told when this happens and can pick
+  those places from the list.
+- A replacement that deletes a term (the new term is empty) can't be changed back
+  automatically.
+- Entries made with version 0.1.0 didn't record their places. **Change back** asks you to pick
+  their places from the list.
 - Progress sync (kosync) using the *binary* document matching sees an edited book as a new
   document.
-- Rewriting a large novel takes a few seconds on e-ink devices.
 
 ## Compatibility
 
