@@ -1,0 +1,36 @@
+name: Release
+# Push a tag like v0.2.0 after bumping `version` in termreplace.koplugin/_meta.lua.
+# Storefront picks up releases that carry a *koplugin*.zip asset.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check _meta.lua version matches the tag
+        run: |
+          meta=$(sed -n 's/.*version *= *"\([^"]*\)".*/\1/p' termreplace.koplugin/_meta.lua)
+          if [ "v$meta" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::_meta.lua version is $meta but the tag is $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          sudo apt-get update && sudo apt-get install -y luajit
+          luajit tests/test_epubedit.lua
+
+      - name: Package
+        run: zip -r termreplace.koplugin.zip termreplace.koplugin -x '*/.*'
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: termreplace.koplugin.zip
+          generate_release_notes: true
