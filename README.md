@@ -7,12 +7,15 @@ in every chapter and in the table of contents.
 ## Install
 
 **With Storefront (recommended):** open Storefront, search for `termreplace` and install it.
-Until it shows up in the catalog, use **Install from URL** with `xros96905/termreplace.koplugin`.
 Updates then appear in Storefront's update list.
 
 **Manually:** download `termreplace.koplugin.zip` from the latest release, unzip it, and copy the
 `termreplace.koplugin` folder into `koreader/plugins/` on the device. On a Kindle this is
 `/mnt/us/koreader/plugins/`. Restart KOReader.
+
+To get updates through Storefront after a manual install, open Storefront's **Installed** tab,
+tap Term replace, choose **Match with URL**, and enter owner `xros96905` and repository
+`termreplace.koplugin`.
 
 ## Use
 
